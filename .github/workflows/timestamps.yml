@@ -1,0 +1,108 @@
+name: Extract Word Timestamps
+
+on:
+  workflow_dispatch:
+    inputs:
+      audio_file:
+        description: 'Exact filename in your repo (e.g., audio.mp3, en.mp3, hi.mp3)'
+        required: true
+        default: 'audio.mp3'
+        type: string
+      language:
+        description: 'Language code (en = English, hi = Hindi, or leave blank to auto-detect)'
+        required: false
+        default: ''
+        type: string
+      model_size:
+        description: 'Whisper model (small = fast, medium = best accuracy for Hindi/English)'
+        required: true
+        default: 'medium'
+        type: choice
+        options:
+          - base
+          - small
+          - medium
+          - large-v3
+
+jobs:
+  transcribe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install FFmpeg & faster-whisper
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install faster-whisper
+
+      - name: Generate Word-Level JSON & SRT
+        env:
+          AUDIO_FILE: ${{ github.event.inputs.audio_file }}
+          LANG_CODE: ${{ github.event.inputs.language }}
+          MODEL_SIZE: ${{ github.event.inputs.model_size }}
+        run: |
+          python3 - << 'EOF'
+          import os, json
+          from faster_whisper import WhisperModel
+
+          audio_path = os.environ["AUDIO_FILE"]
+          lang = os.environ["LANG_CODE"].strip() or None
+          model_size = os.environ["MODEL_SIZE"]
+
+          if not os.path.exists(audio_path):
+              raise FileNotFoundError(f"Audio file '{audio_path}' not found in repository!")
+
+          print(f"Loading Whisper '{model_size}' model...")
+          model = WhisperModel(model_size, device="cpu", compute_type="int8")
+
+          segments, info = model.transcribe(
+              audio_path,
+              language=lang,
+              word_timestamps=True
+          )
+
+          print(f"Detected language: {info.language} (probability {info.language_probability:.2f})")
+
+          words_data = []
+          for segment in segments:
+              if segment.words:
+                  for w in segment.words:
+                      words_data.append({
+                          "word": w.word.strip(),
+                          "start": round(w.start, 3),
+                          "end": round(w.end, 3)
+                      })
+
+          # 1. Save JSON
+          with open("timestamps.json", "w", encoding="utf-8") as f:
+              json.dump(words_data, f, ensure_ascii=False, indent=2)
+
+          # 2. Save Word-by-Word SRT
+          def fmt_srt(sec):
+              h = int(sec // 3600)
+              m = int((sec % 3600) // 60)
+              s = int(sec % 60)
+              ms = int(round((sec - int(sec)) * 1000))
+              return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+          with open("words.srt", "w", encoding="utf-8") as f:
+              for idx, item in enumerate(words_data, 1):
+                  f.write(f"{idx}\n{fmt_srt(item['start'])} --> {fmt_srt(item['end'])}\n{item['word']}\n\n")
+
+          print(f"Done! Extracted {len(words_data)} words.")
+          EOF
+
+      - name: Upload JSON & SRT Files
+        uses: actions/upload-artifact@v4
+        with:
+          name: word-timestamps
+          path: |
+            timestamps.json
+            words.srt
+            
